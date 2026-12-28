@@ -518,7 +518,9 @@ const ENV = [['r8', 0], ['r16', 0], ['r32', 0], ['w8', 1], ['w16', 1], ['w32', 1
   ['cpr', 0], ['cpw', 1], ['eret', 4], ['ru', 0], ['wu', 1]];
 const F = Object.fromEntries(ENV.map(([n], i) => [n, i]));
 const H = { rd8: 14, rd16: 15, rd32: 16, wr8: 17, wr16: 18, wr32: 19, run: 20, first: 21 };
-const L = { idx: 0, a: 1, b: 2, r: 3, k: 4, t: 5, w: 6 };
+const L = { idx: 0, a: 1, b: 2, r: 3, k: 4, t: 5, g: 6, w: 25 }; // g: copies of the shared registers and flags, in the order of G
+// These read or change registers behind the function's back, so functions with them work on the shared registers directly.
+const looksOutside = (i) => i.t === 'swi' || i.t === 'mrs' || i.t === 'msr' || i.t === 'cp15' || (i.t === 'ldm' && i.user) || (i.t === 'alu' && i.s && i.rd === 15 && (i.o < 8 || i.o > 11));
 
 function memoryHelpers(cpu) {
   const helper = (write, bytes, slow) => {
@@ -544,7 +546,15 @@ function memoryHelpers(cpu) {
 }
 
 class Emitter {
-  constructor(f, v5) { this.f = f; this.v5 = v5; this.c = new Code(); }
+  constructor(f, v5) {
+    this.f = f; this.v5 = v5; this.c = new Code();
+    this.copies = ![...f.insns.values()].some(looksOutside); this.used = new Set(); this.changed = new Set();
+  }
+  /** Read or write a shared register or flag, or this function's own copy of it. */
+  gget(n) { if (!this.copies) this.c.gget(n); else { this.used.add(n); this.c.get(L.g + n); } }
+  gset(n) { if (!this.copies) this.c.gset(n); else { this.used.add(n); this.changed.add(n); this.c.set(L.g + n); } }
+  /** Leave the function with the next address on the stack. `depth`: how many ifs we are inside. */
+  exit(depth = this.depth) { if (this.copies) this.c.br(this.toLoop + 1 + depth); else this.c.op(op.ret); }
 
   build() {
     const { c, f } = this;
@@ -557,7 +567,7 @@ class Emitter {
     for (let i = 0; i < n; i++) c.u(i);
     c.op(op.end);
     this.blocks.forEach((start, i) => {
-      this.toLoop = n - 1 - i;
+      this.toLoop = n - 1 - i; this.at = i; this.depth = 0;
       const list = []; let k = start;
       do { const ins = f.insns.get(k); list.push([k, ins]); k += ins.size; } while (f.insns.has(k) && !this.index.has(k) && list.at(-1)[1].t !== 'bad');
       c.gget(G.budget).i32(list.length).op(op.sub).gset(G.budget);
@@ -566,33 +576,38 @@ class Emitter {
       if (i < n - 1) c.op(op.end);
     });
     c.op(op.end, op.unreachable);
-    return c;
+    if (!this.copies) return c;
+    const all = new Code(); for (const r of this.used) all.gget(r).set(L.g + r); // used registers in, changed ones out
+    all.op(op.block, I32); all.b = all.b.concat(c.b); all.op(op.end);
+    for (const r of this.changed) all.get(L.g + r).gset(r);
+    return all;
   }
   jump(target, from, depth) {
     const { c } = this, i = this.index.get(target);
-    if (i === undefined) { c.i32(target).op(op.ret); return; }
-    if (target <= from) c.gget(G.budget).i32(0).op(op.ltS, op.if, VOID).i32(target).op(op.ret, op.end);
+    if (i === undefined) { c.i32(target); this.exit(depth); return; }
+    if (i > this.at) { c.br(i - this.at - 1 + depth); return; } // forwards: straight there
+    if (target <= from) { c.gget(G.budget).i32(0).op(op.ltS, op.if, VOID).i32(target); this.exit(depth + 1); c.op(op.end); }
     c.i32(i).set(L.idx).br(this.toLoop + depth);
   }
 
   get(r, extra = 0) {
-    if (r !== 15) return this.c.gget(r);
+    if (r !== 15) { this.gget(r); return this.c; }
     return this.c.i32((this.key & 1 ? this.key + 3 : this.key + 8) + extra);
   }
-  set(r) { this.c.gset(r); }
-  setNZ() { this.c.get(L.r).gset(G.n).get(L.r).gset(G.z); }
+  set(r) { this.gset(r); }
+  setNZ() { this.c.get(L.r); this.gset(G.n); this.c.get(L.r); this.gset(G.z); }
 
   condition(cond) {
     const { c } = this;
-    const nv = () => c.gget(G.n).i32(31).op(op.shrU).gget(G.v);
+    const f = (n) => { this.gget(G[n]); return c; }, nv = () => { f('n').i32(31).op(op.shrU); f('v'); };
     switch (cond >> 1) {
-      case 0: c.gget(G.z).op(op.eqz); break;
-      case 1: c.gget(G.c); break;
-      case 2: c.gget(G.n).i32(31).op(op.shrU); break;
-      case 3: c.gget(G.v); break;
-      case 4: c.gget(G.c).gget(G.z).i32(0).op(op.ne, op.and); break;
+      case 0: f('z').op(op.eqz); break;
+      case 1: f('c'); break;
+      case 2: f('n').i32(31).op(op.shrU); break;
+      case 3: f('v'); break;
+      case 4: f('c'); f('z').i32(0).op(op.ne, op.and); break;
       case 5: nv(); c.op(op.eq); break;
-      default: nv(); c.op(op.eq).gget(G.z).i32(0).op(op.ne, op.and);
+      default: nv(); c.op(op.eq); f('z').i32(0).op(op.ne, op.and);
     }
     if (cond & 1) c.op(op.eqz);
   }
@@ -606,7 +621,7 @@ class Emitter {
     this[i.t](i);
     if (conditional) c.op(op.end);
   }
-  bad() { this.c.i32(this.key).op(op.ret); }
+  bad() { this.c.i32(this.key); this.exit(); }
 
   /** Return the address in local t. Bit 0 picks Thumb where this processor allows it. */
   leave(interwork) {
@@ -614,7 +629,7 @@ class Emitter {
     if (interwork) c.get(L.t).get(L.t).i32(-4).op(op.and).get(L.t).i32(1).op(op.and, op.select);
     else if (this.key & 1) c.get(L.t).i32(1).op(op.or);
     else c.get(L.t).i32(-4).op(op.and);
-    c.op(op.ret);
+    this.exit();
   }
   leaveException() { this.c.get(L.t).i32(-2).op(op.and).call(F.eret).op(op.or, op.ret); }
 
@@ -630,7 +645,7 @@ class Emitter {
       const { rm, st, amt } = s;
       if (st === 0 && amt === 0) { this.get(rm).set(L.b); return false; }
       if (wantCarry) this.get(rm).i32(st === 0 ? 32 - amt : amt - 1).op(op.shrU).i32(1).op(op.and).set(L.k);
-      if (st === 4) c.gget(G.c).i32(31).op(op.shl).gget(rm).i32(1).op(op.shrU, op.or);
+      if (st === 4) { this.gget(G.c); c.i32(31).op(op.shl); this.gget(rm); c.i32(1).op(op.shrU, op.or); }
       else if (amt === 32) { if (st === 1) c.i32(0); else this.get(rm).i32(31).op(op.shrS); }
       else this.get(rm).i32(amt).op([op.shl, op.shrU, op.shrS, op.rotr][st]);
       c.set(L.b);
@@ -640,16 +655,16 @@ class Emitter {
     this.get(rs, 4).i32(255).op(op.and).set(L.t);
     if (st === 3) {
       this.get(rm, 4).get(L.t).op(op.rotr).set(L.b);
-      if (wantCarry) c.get(L.b).i32(31).op(op.shrU).gget(G.c).get(L.t).op(op.select).set(L.k);
+      if (wantCarry) { c.get(L.b).i32(31).op(op.shrU); this.gget(G.c); c.get(L.t).op(op.select).set(L.k); }
       return wantCarry;
     }
     const amount = () => c.get(L.t).i32(33).get(L.t).i32(33).op(op.ltU, op.select, op.extU);
     if (st === 0) {
-      c.gget(G.c).op(op.extU).i64(32).op(op.shl64); this.get(rm, 4).op(op.extU, op.or64); amount(); c.op(op.shl64).set(L.w);
+      this.gget(G.c); c.op(op.extU).i64(32).op(op.shl64); this.get(rm, 4).op(op.extU, op.or64); amount(); c.op(op.shl64).set(L.w);
       c.get(L.w).op(op.wrap).set(L.b);
       if (wantCarry) c.get(L.w).i64(32).op(op.shrU64, op.wrap).i32(1).op(op.and).set(L.k);
     } else {
-      this.get(rm, 4).op(st === 1 ? op.extU : op.extS).i64(1).op(op.shl64).gget(G.c).op(op.extU, op.or64); amount();
+      this.get(rm, 4).op(st === 1 ? op.extU : op.extS).i64(1).op(op.shl64); this.gget(G.c); c.op(op.extU, op.or64); amount();
       c.op(st === 1 ? op.shrU64 : op.shrS64).set(L.w);
       c.get(L.w).i64(1).op(op.shrU64, op.wrap).set(L.b);
       if (wantCarry) c.get(L.w).op(op.wrap).i32(1).op(op.and).set(L.k);
@@ -676,23 +691,23 @@ class Emitter {
         c.op(o === 1 || o === 9 ? op.xor : o === 12 ? op.or : op.and);
       }
       c.set(L.r);
-      if (flags) { this.setNZ(); if (hasCarry) c.get(L.k).gset(G.c); }
+      if (flags) { this.setNZ(); if (hasCarry) { c.get(L.k); this.gset(G.c); } }
     } else {
       const add = o === 4 || o === 5 || o === 11, withCarry = o === 5 || o === 6 || o === 7;
       c.get(L.a).get(L.b).op(add ? op.add : op.sub);
-      if (withCarry) { c.gget(G.c).op(op.add); if (!add) c.i32(1).op(op.sub); }
+      if (withCarry) { this.gget(G.c); c.op(op.add); if (!add) c.i32(1).op(op.sub); }
       c.set(L.r);
       if (flags) {
         this.setNZ();
         c.get(L.a).get(add ? L.r : L.b).op(op.xor);
-        c.get(add ? L.b : L.a).get(L.r).op(op.xor, op.and).i32(31).op(op.shrU).gset(G.v);
+        c.get(add ? L.b : L.a).get(L.r).op(op.xor, op.and).i32(31).op(op.shrU); this.gset(G.v);
         if (add) {
           c.get(L.r).get(L.a).op(op.ltU);
-          if (withCarry) c.get(L.r).get(L.a).op(op.eq).gget(G.c).op(op.and, op.or);
+          if (withCarry) { c.get(L.r).get(L.a).op(op.eq); this.gget(G.c); c.op(op.and, op.or); }
         } else if (withCarry) {
-          c.get(L.a).get(L.b).op(op.gtU).get(L.a).get(L.b).op(op.eq).gget(G.c).op(op.and, op.or);
+          c.get(L.a).get(L.b).op(op.gtU).get(L.a).get(L.b).op(op.eq); this.gget(G.c); c.op(op.and, op.or);
         } else c.get(L.a).get(L.b).op(op.geU);
-        c.gset(G.c);
+        this.gset(G.c);
       }
     }
     if (test) return;
@@ -715,7 +730,7 @@ class Emitter {
     this.get(rm).op(ext); this.get(rs).op(ext, op.mul64);
     if (acc) { this.pair(lo, hi); c.op(op.add64); }
     c.set(L.w); this.setPair(lo, hi);
-    if (s) { c.gget(hi).gset(G.n).gget(hi).gget(lo).op(op.or).gset(G.z); }
+    if (s) { this.gget(hi); this.gset(G.n); this.gget(hi); this.gget(lo); c.op(op.or); this.gset(G.z); }
   }
   half(r, top) { this.get(r); if (top) this.c.i32(16).op(op.shrS); else this.c.op(op.ext16); }
   smulx({ o, x, y, rd, rn, rs, rm }) {
@@ -791,16 +806,20 @@ class Emitter {
   b({ target, link, toThumb }) {
     const { c } = this, to = (target | (toThumb ? 1 : 0)) >>> 0;
     if (!link) { this.jump(to, this.key, this.depth); return; }
-    c.i32(this.next); this.set(14); c.i32(to).op(op.ret);
+    c.i32(this.next); this.set(14); c.i32(to); this.exit();
   }
   bx({ rm, link }) {
     this.get(rm).set(L.t);
     if (link) { this.c.i32(this.next); this.set(14); }
     this.leave(true);
   }
-  resume() { this.c.i32(this.next).op(op.ret); }
+  resume() { this.c.i32(this.next).op(op.ret); } // only in functions that work on the shared registers
   swi({ n }) { this.c.i32(n).call(F.swi); this.resume(); }
-  mrs({ spsr, rd }) { this.c.i32(spsr).call(F.mrs); this.set(rd); }
+  mrs({ spsr, rd }) {
+    const { c } = this; c.i32(spsr).call(F.mrs);
+    if (!spsr) { this.gget(G.n); c.i32(-0x80000000).op(op.and, op.or); this.gget(G.z); c.op(op.eqz).i32(30).op(op.shl, op.or); this.gget(G.c); c.i32(29).op(op.shl, op.or); this.gget(G.v); c.i32(28).op(op.shl, op.or); }
+    this.set(rd);
+  }
   msr({ spsr, mask, src }) {
     this.operand(src, false);
     this.c.i32(spsr).i32(mask).get(L.b).call(F.msr);
@@ -822,7 +841,7 @@ function translate({ image, roots, v5, cpu, base = 1, external = () => false, gu
   for (const f of finder.funcs) {
     const e = new Emitter(f, v5), code = e.build(), func = base + tableFuncs.length;
     tableFuncs.push(H.first + tableFuncs.length);
-    funcs.push([0, 5, 1, code]);
+    funcs.push([0, 24, 1, code]);
     e.blocks.forEach((k, block) => { if (f.insns.get(k).t !== 'bad') entries.push({ pc: (k & ~1) >>> 0, thumb: k & 1, func, block }); });
     instructions += f.insns.size;
   }
@@ -959,13 +978,13 @@ class Video2D {
   constructor({ memory, io, pages, at }) {
     this.io = io; this.pages = pages; this.at = at;
     this.u8 = new Uint8Array(memory.buffer); this.u16 = new Uint16Array(memory.buffer); this.u32 = new Uint32Array(memory.buffer);
-    this.out = [0, 1].map(() => new Uint32Array(256 * 192));
+    this.out = [0, 1].map(() => new Uint32Array(256 * 192)); this.bytes = this.out.map((o) => new Uint8ClampedArray(o.buffer));
     this.extBg = [[0, 0, 0, 0], [0, 0, 0, 0]]; this.extObj = [0, 0]; // extended palettes, as addresses in WASM memory
     this.ref = [new Int32Array(4), new Int32Array(4)];
     this.top = new Uint32Array(256); this.under = new Uint32Array(256); // the two dots nearest the viewer
     this.win = new Uint8Array(256); this.open = true; this.objWin = new Uint8Array(256);
     this.objDot = new Uint32Array(256); this.objPrio = new Uint8Array(256); this.objSeen = 0;
-    this.copying = 0; this.line3d = null; // set to (y) => { color: Uint16Array(256), alpha: Uint8Array(256) }
+    this.copying = 0; this.paint3d = null; this.line3d = null; // set to (y) => { color: Uint16Array(256), alpha: Uint8Array(256) }
   }
   reg(o) { return this.io.getUint16(this.ro + o, true); }
 
@@ -1085,6 +1104,20 @@ class Video2D {
     else if (kind === 3 && cnt & 0x80) { type = cnt & 4 ? 3 : 2; w = [128, 256, 512, 512][size]; h = [128, 256, 256, 512][size]; at = base + ((cnt >> 8) & 31) * 0x4000; }
     const chars = base + ((cnt >> 2) & 15) * 0x4000 + (e ? 0 : ((disp >>> 24) & 7) * 0x10000), map = base + ((cnt >> 8) & 31) * 0x800 + (e ? 0 : ((disp >>> 27) & 7) * 0x10000);
     const across = w >> 3, useExt = disp & 0x40000000, ext = this.extBg[e][n] >> 1;
+    if (dx === 256 && dy === 0 && type < 2) { // not actually turned or resized: whole tiles at a time
+      let ty = py >> 8, tx = px >> 8, x = 0; if (wrap) { ty &= h - 1; tx &= w - 1; } else { if (ty < 0 || ty >= h || tx >= w) return; if (tx < 0) { x = -tx; tx = 0; } }
+      const stop = wrap ? 256 : Math.min(256, x + w - tx), row = map + (ty >> 3) * across * (type ? 2 : 1), { u32 } = this;
+      while (x < stop) {
+        const m = row + (type ? (tx >> 3) * 2 : tx >> 3), mp = pages[m >>> 14] + (m & 0x3FFF), t = type ? u16[mp >> 1] : u8[mp], a = chars + (t & 0x3FF) * 64 + (t & 0x800 ? 7 - (ty & 7) : ty & 7) * 8;
+        const data = pages[a >>> 14] + (a & 0x3FFF), first = tx & 7, count = Math.min(8 - first, stop - x);
+        if (u32[data >> 2] | u32[(data >> 2) + 1]) {
+          const flip = t & 0x400 ? 7 : 0, colors = type && useExt ? ext + (t >> 12) * 256 : palette;
+          for (let k = 0; k < count; k++) { const c = u8[data + ((first + k) ^ flip)], p = x + k; if (c && (open || win[p] & bit)) { under[p] = top[p]; top[p] = (u16[colors + c] & 0x7FFF) | tag; } }
+        }
+        x += count; tx += count; if (wrap) tx &= w - 1;
+      }
+      return;
+    }
     for (let x = 0; x < 256; x++, px += dx, py += dy) {
       let tx = px >> 8, ty = py >> 8;
       if (wrap) { tx &= w - 1; ty &= h - 1; } else if (tx < 0 || ty < 0 || tx >= w || ty >= h) continue;
@@ -1103,7 +1136,8 @@ class Video2D {
 
   layer3d(y) {
     if (!this.line3d) return;
-    const { color, alpha } = this.line3d(y), shift = this.reg(0x10) & 511, { top, under, win, open } = this;
+    const shift = this.reg(0x10) & 511; if (!shift && this.paint3d) { if (this.paint3d(y, this.top, this.under, this.open ? null : this.win)) this.special = true; return; }
+    const { color, alpha } = this.line3d(y), { top, under, win, open } = this;
     for (let x = 0; x < 256; x++) { const sx = (x + shift) & 511; if (sx < 256 && alpha[sx] && (open || win[x] & 1)) { under[x] = top[x]; top[x] = color[sx] | ((32 + alpha[sx]) << 24); } }
     this.special = true;
   }
@@ -1137,6 +1171,18 @@ class Video2D {
       const tag = (OBJ << 16) | ((mode === 1 ? 17 : mode === 3 ? pal + 1 : 0) << 24), cy = ly - (bh >> 1), end = Math.min(bw, 256 - left);
       if (mode === 1 || mode === 3) this.special = true;
       let tx, ty = a1 & 0x2000 ? h - 1 - ly : ly;
+      if (!turned && mode !== 2 && type < 2) { // upright pictures: look each tile up once
+        const wide = type ? 64 : 32, row = at + (ty >> 3) * stride + (ty & 7) * (type ? 8 : 4), { u32 } = this; let tile = -1, data = 0, dots = 0, seen = false;
+        for (let k = left < 0 ? -left : 0; k < end; k++) {
+          const x = left + k; if (objPrio[x] <= prio) continue;
+          const tx = a1 & 0x1000 ? w - 1 - k : k;
+          if (tx >> 3 !== tile) { tile = tx >> 3; const a = row + tile * wide; data = pages[a >>> 14] + (a & 0x3FFF); if (!type) dots = u32[data >> 2]; }
+          const c = type ? u8[data + (tx & 7)] : (dots >>> ((tx & 7) * 4)) & 15; if (!c) continue;
+          objDot[x] = (u16[colors + c] & 0x7FFF) | tag; objPrio[x] = prio; seen = true;
+        }
+        if (seen) this.objSeen |= 1 << prio;
+        continue;
+      }
       for (let k = left < 0 ? -left : 0; k < end; k++) {
         const x = left + k;
         if (mode !== 2 && objPrio[x] <= prio) continue;
@@ -1218,13 +1264,19 @@ for (const [n, list] of [[0, [0x11, 0x15, 0x41]], [1, [0x10, 0x12, 0x13, 0x14, 0
   [2, [0x23, 0x71]], [3, [0x1B, 0x1C, 0x70]], [9, [0x1A]], [12, [0x17, 0x19]], [16, [0x16, 0x18]], [32, [0x34]]]) for (const c of list) { COUNTS[c] = n; KNOWN[c] = 1; }
 
 const s16 = (x) => (x << 16) >> 16, s10 = (x) => (x << 22) >> 22;
+const UNIT = 1 / 4096;
 const identity = () => { const m = new Float64Array(16); m[0] = m[5] = m[10] = m[15] = 4096; return m; };
 /** out = a x b. `out` may be `b`. */
 const T = new Float64Array(16);
 function multiply(out, a, b) {
-  for (let r = 0; r < 16; r += 4) for (let c = 0; c < 4; c++) T[r + c] = Math.floor((a[r] * b[c] + a[r + 1] * b[4 + c] + a[r + 2] * b[8 + c] + a[r + 3] * b[12 + c]) / 4096);
-  out.set(T);
+  for (let r = 0; r < 16; r += 4) {
+    const a0 = a[r], a1 = a[r + 1], a2 = a[r + 2], a3 = a[r + 3];
+    T[r] = Math.floor((a0 * b[0] + a1 * b[4] + a2 * b[8] + a3 * b[12]) * UNIT); T[r + 1] = Math.floor((a0 * b[1] + a1 * b[5] + a2 * b[9] + a3 * b[13]) * UNIT);
+    T[r + 2] = Math.floor((a0 * b[2] + a1 * b[6] + a2 * b[10] + a3 * b[14]) * UNIT); T[r + 3] = Math.floor((a0 * b[3] + a1 * b[7] + a2 * b[11] + a3 * b[15]) * UNIT);
+  }
+  copy(out, T);
 }
+const copy = (to, from) => { for (let k = 0; k < 16; k++) to[k] = from[k]; }; // quicker than set() for so few
 
 const VERTEX_SIZE = 11; // x y z w, r g b a, s t, flags
 const POLY_SIZE = 6;    // first corner, corners, attributes, picture, palette, viewport
@@ -1232,7 +1284,7 @@ const MAX_POLYS = 4096;
 
 class PolygonList {
   constructor() { this.vertices = new Float32Array(MAX_POLYS * 4 * VERTEX_SIZE); this.polys = new Int32Array(MAX_POLYS * POLY_SIZE); this.order = new Float32Array(MAX_POLYS); this.reset(); }
-  reset() { this.polyCount = 0; this.vertexCount = 0; this.manualOrder = false; this.byDistance = false; }
+  reset() { this.polyCount = 0; this.vertexCount = 0; this.manualOrder = false; this.byDistance = false; this.partial = false; }
 }
 
 class Geometry {
@@ -1240,6 +1292,7 @@ class Geometry {
     this.onReady = onReady; // called whenever there is room for more commands
     this.shown = new PolygonList(); this.next = new PolygonList();
     this.packed = 0; this.current = 0; this.need = 0; this.have = 0; this.params = new Int32Array(32); this.portHave = 0; this.portCommand = 0;
+    this.streak = 0; this.counted = false; this.unseen = false; // unseen: this picture will not be shown, so its shapes are left out
     this.waiting = []; this.finished = false; // after "picture finished", commands wait for the next screen refresh
     this.mode = 0; this.projection = identity(); this.position = identity(); this.direction = identity(); this.picture = identity(); this.clip = identity(); this.clipOld = false;
     this.projectionSaved = identity(); this.pictureSaved = identity(); this.saved = Array.from({ length: 32 }, () => [identity(), identity()]);
@@ -1258,6 +1311,16 @@ class Geometry {
     if (!this.need) { this.packed = x >>> 0; this.unpack(); return; }
     this.params[this.have++] = x;
     if (this.have === this.need) { this.need = 0; this.run(this.current, this.params, this.have); this.unpack(); }
+  }
+  /** Many words at once, straight from memory. */
+  feed(u32, at, count) {
+    const { params } = this;
+    for (const end = at + count; at < end;) {
+      if (!this.need) { this.packed = u32[at++]; this.unpack(); continue; }
+      const n = Math.min(this.need - this.have, end - at); for (let k = 0; k < n; k++) params[this.have + k] = u32[at + k];
+      this.have += n; at += n;
+      if (this.have === this.need) { this.need = 0; this.run(this.current, params, this.have); this.unpack(); }
+    }
   }
   unpack() {
     while (this.packed) {
@@ -1279,14 +1342,18 @@ class Geometry {
     this.waiting.push(command, n); for (let k = 0; k < n; k++) this.waiting.push(p[k]);
   }
   /** The screen refresh: show the finished picture and carry on with commands that were waiting. */
-  vblank() {
-    if (!this.finished) return false;
+  vblank(later = true) {
+    if (!this.finished) { this.streak = Math.min(this.streak, 0); return false; }
     const list = this.shown; this.shown = this.next; this.next = list; list.reset(); this.finished = false;
+    // Safe to leave out only while the game finishes a picture every frame, so it is certain which ones get shown.
+    this.streak++; this.unseen = list.partial = !later && this.streak > 4 && !this.counted;
     const q = this.waiting, p = new Int32Array(32); let at = 0;
     while (at < q.length && !this.finished) { const c = q[at], n = q[at + 1]; for (let k = 0; k < n; k++) p[k] = q[at + 2 + k]; at += 2 + n; this.execute(c, p); }
     this.waiting = at < q.length ? q.slice(at) : [];
     this.checkReady(); return true;
   }
+  /** A picture was needed after all: leave nothing out for a while. */
+  playSafe() { this.streak = -60; }
   get ready() { return this.irqMode === 1 ? this.waiting.length < 128 : this.irqMode === 2 && !this.waiting.length; }
   checkReady() { if (this.ready) this.onReady(); }
 
@@ -1298,6 +1365,7 @@ class Geometry {
   set status(x) { if (x & 0x8000) { this.error = 0; this.projectionLevel = 0; } this.irqMode = (x >>> 30) & 3; this.checkReady(); }
   read(o) {
     if (o === 0x600) return this.status;
+    if (o === 0x604) this.counted = true;
     if (o === 0x604) return this.next.polyCount | (this.next.vertexCount << 16);
     if (o >= 0x620 && o < 0x630) return this.point[(o - 0x620) >> 2] | 0;
     if (o >= 0x630 && o < 0x638) { const k = (o - 0x630) >> 1; return (this.vector[k] & 0xFFFF) | ((this.vector[k + 1] ?? 0) << 16); }
@@ -1314,12 +1382,12 @@ class Geometry {
     else { fn(this.position); if (this.mode === 2 && !scaling) fn(this.direction); }
     this.clipOld = true;
   }
-  save(level) { if (level > 30) this.error = 1; const s = this.saved[level & 31]; s[0].set(this.position); s[1].set(this.direction); }
-  restore(level) { if (level > 30) this.error = 1; const s = this.saved[level & 31]; this.position.set(s[0]); this.direction.set(s[1]); this.clipOld = true; }
+  save(level) { if (level > 30) this.error = 1; const s = this.saved[level & 31]; copy(s[0], this.position); copy(s[1], this.direction); }
+  restore(level) { if (level > 30) this.error = 1; const s = this.saved[level & 31]; copy(this.position, s[0]); copy(this.direction, s[1]); this.clipOld = true; }
   matrix(p, n) {
     const m = M; m.fill(0); m[15] = 4096;
     if (n === 16) for (let k = 0; k < 16; k++) m[k] = p[k];
-    else for (let k = 0; k < n; k++) m[Math.floor(k / 3) * 4 + k % 3] = p[k];
+    else for (let k = 0, o = 0; k < n; k += 3, o += 4) { m[o] = p[k]; m[o + 1] = p[k + 1]; m[o + 2] = p[k + 2]; }
     return m;
   }
 
@@ -1342,7 +1410,12 @@ class Geometry {
         return;
       case 0x15: this.change((m) => m.set(IDENTITY)); return;
       case 0x16: case 0x17: { const a = this.matrix(p, command === 0x16 ? 16 : 12); this.change((m) => m.set(a)); return; }
-      case 0x18: case 0x19: case 0x1A: { const a = this.matrix(p, command === 0x18 ? 16 : command === 0x19 ? 12 : 9); this.change((m) => multiply(m, a, m)); return; }
+      case 0x18: case 0x19: case 0x1A: {
+        const a = this.matrix(p, command === 0x18 ? 16 : command === 0x19 ? 12 : 9), { mode } = this;
+        if (mode === 3) { multiply(this.picture, a, this.picture); return; }
+        if (mode === 0) multiply(this.projection, a, this.projection); else { multiply(this.position, a, this.position); if (mode === 2) multiply(this.direction, a, this.direction); }
+        this.clipOld = true; return;
+      }
       case 0x1B: this.change((m) => { for (let k = 0; k < 12; k++) m[k] = Math.floor(m[k] * p[k >> 2] / 4096); }, true); return;
       case 0x1C: this.change((m) => { for (let k = 0; k < 4; k++) m[12 + k] += Math.floor((p[0] * m[k] + p[1] * m[4 + k] + p[2] * m[8 + k]) / 4096); }); return;
       case 0x20: this.setColor(p[0]); return;
@@ -1383,19 +1456,23 @@ class Geometry {
     return [(x * m[0] + y * m[4] + z * m[8]) / 4096, (x * m[1] + y * m[5] + z * m[9]) / 4096, (x * m[2] + y * m[6] + z * m[10]) / 4096];
   }
   normal(packed) {
+    if (this.unseen) return;
     if (this.image >>> 30 === 2) {
       const x = s10(packed), y = s10(packed >> 10), z = s10(packed >> 20), m = this.picture;
       this.s = this.rawS + Math.floor((x * m[0] + y * m[4] + z * m[8]) / 2097152); this.t = this.rawT + Math.floor((x * m[1] + y * m[5] + z * m[9]) / 2097152);
     }
-    const [x, y, z] = this.turn(packed), c = this.color, e = this.emission; c[0] = e[0]; c[1] = e[1]; c[2] = e[2];
+    const a = s10(packed), b = s10(packed >> 10), d = s10(packed >> 20), m = this.direction, { color: c, emission: e, diffuse, ambient, specular, attr } = this;
+    const x = (a * m[0] + b * m[4] + d * m[8]) * UNIT, y = (a * m[1] + b * m[5] + d * m[9]) * UNIT, z = (a * m[2] + b * m[6] + d * m[10]) * UNIT;
+    c[0] = e[0]; c[1] = e[1]; c[2] = e[2];
     for (let n = 0; n < 4; n++) {
-      if (!((this.attr >> n) & 1)) continue;
+      if (!((attr >> n) & 1)) continue;
       const l = this.lights[n], facing = Math.min(1, Math.max(0, -(x * l.x + y * l.y + z * l.z) / 262144));
       const half = Math.min(1, Math.max(0, -(x * l.x + y * l.y + z * (l.z - 512)) / 524288)); let glint = half * half;
       if (this.useShine) glint = this.shine[Math.floor(glint * 127)] / 256;
-      for (let k = 0; k < 3; k++) c[k] += l.color[k] * (this.diffuse[k] * facing + this.ambient[k] + this.specular[k] * glint);
+      const { color } = l;
+      for (let k = 0; k < 3; k++) c[k] += color[k] * (diffuse[k] * facing + ambient[k] + specular[k] * glint);
     }
-    for (let k = 0; k < 3; k++) c[k] = Math.min(1, c[k]);
+    if (c[0] > 1) c[0] = 1; if (c[1] > 1) c[1] = 1; if (c[2] > 1) c[2] = 1;
   }
   transform(x, y, z) {
     this.updateClip(); const m = this.clip, o = P;
@@ -1403,12 +1480,15 @@ class Geometry {
     return o;
   }
   corner() {
-    const { x, y, z, strip, color } = this, c = this.transform(x, y, z), v = strip[this.corners];
+    if (this.unseen) return;
+    if (this.clipOld) this.updateClip();
+    const { x, y, z, strip, color, clip: q } = this, v = strip[this.corners];
     if (this.image >>> 30 === 3) {
       const m = this.picture;
       this.s = this.rawS + Math.floor((x * m[0] + y * m[4] + z * m[8]) / 16777216); this.t = this.rawT + Math.floor((x * m[1] + y * m[5] + z * m[9]) / 16777216);
     }
-    v[0] = c[0] / 4096; v[1] = c[1] / 4096; v[2] = c[2] / 4096; v[3] = c[3] / 4096; v[4] = color[0]; v[5] = color[1]; v[6] = color[2]; v[7] = this.s; v[8] = this.t;
+    v[0] = (Math.floor((x * q[0] + y * q[4] + z * q[8]) * UNIT) + q[12]) * UNIT; v[1] = (Math.floor((x * q[1] + y * q[5] + z * q[9]) * UNIT) + q[13]) * UNIT;
+    v[2] = (Math.floor((x * q[2] + y * q[6] + z * q[10]) * UNIT) + q[14]) * UNIT; v[3] = (Math.floor((x * q[3] + y * q[7] + z * q[11]) * UNIT) + q[15]) * UNIT; v[4] = color[0]; v[5] = color[1]; v[6] = color[2]; v[7] = this.s; v[8] = this.t;
     const n = ++this.corners, k = this.kind;
     if (k === 0) { if (n === 3) { this.polygon(strip[0], strip[1], strip[2]); this.corners = 0; } }
     else if (k === 1) { if (n === 4) { this.polygon(strip[0], strip[1], strip[2], strip[3]); this.corners = 0; } }
@@ -1418,7 +1498,7 @@ class Geometry {
       this.odd = !this.odd; const first = strip[0]; strip[0] = strip[1]; strip[1] = strip[2]; strip[2] = first; this.corners = 2;
     } else if (n === 4) {
       this.polygon(strip[0], strip[1], strip[3], strip[2]);
-      const [a, b] = strip; strip[0] = strip[2]; strip[1] = strip[3]; strip[2] = a; strip[3] = b; this.corners = 2;
+      const a = strip[0], b = strip[1]; strip[0] = strip[2]; strip[1] = strip[3]; strip[2] = a; strip[3] = b; this.corners = 2;
     }
   }
   polygon(a, b, c, d) {
@@ -1437,8 +1517,7 @@ class Geometry {
     let o = first * VERTEX_SIZE, lowest = -1; const out = list.vertices;
     for (let k = 0; k < n; k++) {
       const v = k === 0 ? a : k === 1 ? b : k === 2 ? c : d;
-      for (let i = 0; i < 7; i++) out[o + i] = v[i];
-      out[o + 7] = alpha; out[o + 8] = v[7] * su; out[o + 9] = v[8] * tv; out[o + 10] = flags; o += VERTEX_SIZE;
+      out[o] = v[0]; out[o + 1] = v[1]; out[o + 2] = v[2]; out[o + 3] = v[3]; out[o + 4] = v[4]; out[o + 5] = v[5]; out[o + 6] = v[6]; out[o + 7] = alpha; out[o + 8] = v[7] * su; out[o + 9] = v[8] * tv; out[o + 10] = flags; o += VERTEX_SIZE;
       lowest = Math.max(lowest, v[3] > 0 ? Math.min(1, -v[1] / v[3]) : 1);
     }
     const q = list.polys; q[at] = first; q[at + 1] = n; q[at + 2] = attr; q[at + 3] = image; q[at + 4] = this.palette; q[at + 5] = this.viewport;
@@ -1687,6 +1766,17 @@ class Render3D {
 
   /** Collect the picture started by draw(). */
   finish() { if (this.pending && this.gl) { this.gl.getBufferSubData(this.gl.PIXEL_PACK_BUFFER, 0, this.pixels); this.pending = null; } }
+  /** Puts one screen line on top of the 2D layers below it. Returns whether any of it is see-through. */
+  paint(y, top, under, win) {
+    const words = this.words, from = (H - 1 - y) * W; let clear = false;
+    for (let x = 0; x < W; x++) {
+      const p = words[from + x], a = p >>> 24; if (!a || (win && !(win[x] & 1))) continue;
+      if (a === 255) { under[x] = top[x]; top[x] = (p >> 3) & 31 | (p >> 6) & 0x3E0 | (p >> 9) & 0x7C00 | 0x3F000000; continue; }
+      const a5 = Math.round(a * 31 / 255); if (!a5) continue;
+      const f = (s) => Math.min(31, Math.round(((p >> s) & 255) * 31 / a)); under[x] = top[x]; top[x] = f(0) | f(8) << 5 | f(16) << 10 | (32 + a5) << 24; clear ||= a5 < 31;
+    }
+    return clear;
+  }
   /** One screen line as DS colors plus 0-31 opacity. */
   line(y) {
     const { color, alpha } = this.row, from = (H - 1 - y) * W, words = this.words;
@@ -1765,6 +1855,31 @@ class Sound {
     }
   }
 
+  /** The next n samples of one channel, before volume. */
+  fill(k, c, n, format, speed) {
+    const { wave, io, u8, u16, pages } = this; let { part, at, value, step } = c;
+    if (format === 3) { for (let x = 0; x < n; x++) { wave[x] = c.value; part += speed; while (part >= 1) { part -= 1; this.advance(k, c, 3); } } c.part = part; return; }
+    const base = 0x400 + k * 16, per = PER_WORD[format], loop = io.getUint16(base + 10, true) * per, end = loop + (io.getUint32(base + 12, true) & 0x3FFFFF) * per, from = io.getUint32(base + 4, true) & 0x07FFFFFC;
+    for (let x = 0; x < n; x++) {
+      wave[x] = value; part += speed;
+      while (part >= 1) {
+        part -= 1;
+        if (++at >= end) {
+          if ((io.getUint8(base + 3) >> 3 & 3) !== 1 || end <= loop) { c.on = false; c.value = 0; io.setUint8(base + 3, io.getUint8(base + 3) & 0x7F); wave.fill(0, x + 1, n); return; }
+          at = loop; if (format === 2) { value = c.loopValue; step = c.loopStep; }
+        }
+        const a = format === 0 ? from + at : format === 1 ? from + at * 2 : from + (at >> 1), p = pages[a >>> 14] + (a & 0x3FFF);
+        if (format === 0) value = (u8[p] << 24) >> 16; else if (format === 1) value = (u16[p >> 1] << 16) >> 16;
+        else {
+          if (at === loop) { c.loopValue = value; c.loopStep = step; }
+          const q = (u8[p] >> ((at & 1) * 4)) & 15, s = STEP[step], d = (s >> 3) + (q & 1 ? s >> 2 : 0) + (q & 2 ? s >> 1 : 0) + (q & 4 ? s : 0);
+          value = q & 8 ? Math.max(-0x7FFF, value - d) : Math.min(0x7FFF, value + d); step = Math.max(0, Math.min(88, step + STEP_CHANGE[q & 7]));
+        }
+      }
+    }
+    c.part = part; c.at = at; c.value = value; c.step = step;
+  }
+
   mix(n) {
     const { io, left, right, wave, own, out } = this, control = io.getUint16(0x500, true);
     left.fill(0, 0, n); right.fill(0, 0, n); own[0].fill(0, 0, n); own[1].fill(0, 0, n);
@@ -1772,9 +1887,7 @@ class Sound {
       const c = this.channels[k]; if (!c.on) continue;
       const cnt = io.getUint32(0x400 + k * 16, true), v = cnt & 127, format = this.format(k), speed = 512 / (0x10000 - io.getUint16(0x408 + k * 16, true));
       const volume = (v === 127 ? 128 : v) / 128 / DIVIDE[(cnt >> 8) & 3] / 32768, p = (cnt >> 16) & 127, pan = (p === 127 ? 128 : p) / 128;
-      let { part } = c;
-      for (let x = 0; x < n; x++) { wave[x] = c.value; part += speed; while (part >= 1) { part -= 1; if (c.on) this.advance(k, c, format); } }
-      c.part = part;
+      this.fill(k, c, n, format, speed);
       if (k === 1 || k === 3) { const o = own[k >> 1]; for (let x = 0; x < n; x++) o[x] = wave[x] * volume; if ((control >> (k === 1 ? 12 : 13)) & 1) continue; }
       const l = volume * (1 - pan), r = volume * pan; for (let x = 0; x < n; x++) { left[x] += wave[x] * l; right[x] += wave[x] * r; }
     }
@@ -1878,8 +1991,8 @@ class Runtime {
     this.texture = [0, 0, 0, 0]; this.texturePalette = [0, 0, 0, 0, 0, 0]; // 3D picture memory, as addresses in WASM memory
     this.geometry = new Geometry({ onReady: () => this.raise(0, IRQ.geometry) });
     this.render3d = new Render3D({ memory: this.memory, io: this.io[0], texture: this.texture, texturePalette: this.texturePalette });
-    this.video.line3d = (y) => this.render3d.line(y); this.redraw3d = false;
-    this.quotient = null; this.rootValue = null; this.slice = 0;
+    this.video.line3d = (y) => this.render3d.line(y); this.video.paint3d = (...a) => this.render3d.paint(...a); this.redraw3d = false; this.late3d = false;
+    this.answer = new DataView(new ArrayBuffer(16)); this.quotient = null; this.rootValue = null; this.slice = 0;
     this.sound = new Sound({ memory: this.memory, io: this.io[1], pages: this.bus[1].pages, now: () => (this.frame * LINES + this.line + this.slice / SLICES) * LINE_CYCLES / 1024 });
     this.setupMemory();
   }
@@ -1988,7 +2101,7 @@ class Runtime {
 
   // ---- interrupts and processor state
   raise(i, bits) { const s = this.state[i]; s.if = (s.if | bits) >>> 0; this.checkIrq(i); }
-  checkIrq(i) { const s = this.state[i]; if (s.ie & s.if && (s.ime || s.halted)) this.cpus[i].budget.value = Math.min(this.cpus[i].budget.value, -1); }
+  checkIrq(i) { const s = this.state[i]; if (s.ie & s.if && (s.ime || s.halted)) this.cpus[i].budget.value = -1; }
   switchMode(i, mode) {
     const s = this.state[i], r = this.cpus[i].r, key = (m) => (m === 0x1F ? 0x10 : m);
     if (key(mode) !== key(s.mode)) {
@@ -2022,8 +2135,9 @@ class Runtime {
       r8: (a) => bus().r8(a), r16: (a) => bus().r16(a), r32: (a) => bus().r32(a),
       w8: (a, x) => bus().w8(a, x), w16: (a, x) => bus().w16(a, x), w32: (a, x) => { if (!i && (a & ~0x3F) === 0x04000400) this.geometry.fifo(x); else bus().w32(a, x); },
       swi: (n) => this.biosCall(i, n),
-      mrs: (spsr) => (spsr ? st().spsr[st().mode] ?? 0 : this.cpsr(i)) | 0,
+      mrs: (spsr) => { const s = st(); return (spsr ? s.spsr[s.mode] ?? 0 : (s.irqOff ? 0x80 : 0) | s.mode) | 0; }, // translated code adds the flags itself
       msr: (spsr, mask, x) => {
+        if (!spsr && mask === 1) { st().irqOff = !!(x & 0x80); this.switchMode(i, x & 0x1F); this.checkIrq(i); return; } // the usual case: interrupts on or off
         const m = (mask & 1 ? 0xFF : 0) | (mask & 8 ? 0xFF000000 : 0), old = spsr ? st().spsr[st().mode] ?? 0 : this.cpsr(i), v = ((old & ~m) | (x & m)) >>> 0;
         if (spsr) st().spsr[st().mode] = v; else this.setCpsr(i, v);
       },
@@ -2193,7 +2307,7 @@ class Runtime {
       if (mode && io.getUint16(0x304, true) & 1) this.milestones.screensOn = true;
     }
   }
-  yieldNow(i) { this.cpus[i].budget.value = Math.min(this.cpus[i].budget.value, -1); }
+  yieldNow(i) { this.cpus[i].budget.value = -1; }
 
   send(i, x) {
     const s = this.state[i], other = this.state[1 - i];
@@ -2213,16 +2327,25 @@ class Runtime {
   /** Results of the DS's division and square root units, worked out once per question. */
   divide(o) {
     if (!this.quotient) {
-      const io = this.io[0], mode = io.getUint16(0x280, true) & 3;
+      const io = this.io[0], mode = io.getUint16(0x280, true) & 3, high = mode ? io.getInt32(0x294, true) : 0, high2 = mode === 2 ? io.getInt32(0x29C, true) : 0;
+      if (high >= -0x100000 && high < 0x100000 && high2 >= -0x100000 && high2 < 0x100000) { // small enough for ordinary numbers, which are much quicker
+        const n = mode ? high * 0x100000000 + io.getUint32(0x290, true) : io.getInt32(0x290, true), d = mode === 2 ? high2 * 0x100000000 + io.getUint32(0x298, true) : io.getInt32(0x298, true);
+        let q = d ? Math.trunc(n / d) : n < 0 ? 1 : -1, r = d ? n - q * d : n;
+        if (d && (n < 0 ? r > 0 : r < 0)) { const s = n < 0 === d < 0 ? 1 : -1; q -= s; r += s * d; } // the division rounded up
+        const v = this.quotient = this.answer; v.setUint32(0, q >>> 0, true); v.setUint32(4, Math.floor(q / 0x100000000) >>> 0, true); v.setUint32(8, r >>> 0, true); v.setUint32(12, Math.floor(r / 0x100000000) >>> 0, true);
+        return v.getUint16(o & 14, true);
+      }
       const n = mode === 0 ? BigInt(io.getInt32(0x290, true)) : io.getBigInt64(0x290, true), d = mode === 2 ? io.getBigInt64(0x298, true) : BigInt(io.getInt32(0x298, true));
-      const v = this.quotient = new DataView(new ArrayBuffer(16));
+      const v = this.quotient = this.answer;
       v.setBigInt64(0, d === 0n ? (n < 0n ? 1n : -1n) : n / d, true); v.setBigInt64(8, d === 0n ? n : n % d, true);
     }
     return this.quotient.getUint16(o & 14, true);
   }
   root() {
     if (this.rootValue === null) {
-      const io = this.io[0], x = io.getUint16(0x2B0, true) & 1 ? io.getBigUint64(0x2B8, true) : BigInt(io.getUint32(0x2B8, true));
+      const io = this.io[0], high = io.getUint16(0x2B0, true) & 1 ? io.getUint32(0x2BC, true) : 0;
+      if (high < 0x100000) { const x = high * 0x100000000 + io.getUint32(0x2B8, true); let r = Math.floor(Math.sqrt(x)); while (r * r > x) r--; while ((r + 1) * (r + 1) <= x) r++; return this.rootValue = r; }
+      const x = io.getUint16(0x2B0, true) & 1 ? io.getBigUint64(0x2B8, true) : BigInt(io.getUint32(0x2B8, true));
       let r = BigInt(Math.floor(Math.sqrt(Number(x)))); while (r * r > x) r--; while ((r + 1n) * (r + 1n) <= x) r++;
       this.rootValue = Number(r);
     }
@@ -2238,7 +2361,12 @@ class Runtime {
     let count = cnt & (max - 1) || max, s = io.getUint32(o, true), d = io.getUint32(o + 4, true); const d0 = d;
     if (mode === 5) count = Math.max(count, this.card.left);
     const ds = [step, -step, 0, 0][(cnt >>> 23) & 3], dd = [step, -step, 0, step][(cnt >>> 21) & 3];
-    if (i === 0 && wide && d === 0x04000400) { for (let k = 0; k < count; k++, s += ds) this.geometry.fifo(bus.r32(s) | 0); } // a list of 3D commands
+    if (i === 0 && wide && d === 0x04000400) { // a list of 3D commands
+      for (let k = 0; k < count;) {
+        const at = s & 3 ? 0 : bus.at(s >>> 0), run = at && ds === 4 ? Math.min(count - k, (0x4000 - (at & 0x3FFF)) >> 2) : 0; // as much as lies side by side in memory
+        if (run) { this.geometry.feed(this.video.u32, at >> 2, run); k += run; s += run * 4; } else { this.geometry.fifo(bus.r32(s) | 0); k++; s += ds; }
+      }
+    }
     else for (let k = 0; k < count && !(mode === 5 && this.card.left <= 0); k++, s += ds, d += dd) { if (wide) bus.w32(d, bus.r32(s)); else bus.w16(d, bus.r16(s)); }
     io.setUint32(o, s, true); if (((cnt >>> 21) & 3) !== 3) io.setUint32(o + 4, d, true); else io.setUint32(o + 4, d0, true);
     if (!((cnt >>> 25) & 1) || mode === 0) io.setUint32(o + 8, cnt & 0x7FFFFFFF, true);
@@ -2305,14 +2433,20 @@ class Runtime {
       this.milestones[i ? 'arm7Ran' : 'arm9Ran'] = true;
     }
   }
+  start3d() {
+    this.late3d = false;
+    if (this.geometry.shown.partial) this.geometry.playSafe(); else this.render3d.draw(this.geometry.shown); // an incomplete picture: the old one stays
+  }
   draw3d() { this.render3d.draw(this.geometry.shown); this.render3d.finish(); }
-  runFrame() {
-    this.render3d.finish();
+  /** show: this frame's picture will be seen. ahead, later: so will the next one, and the one after. Computers that fall behind leave out the work for pictures nobody sees. */
+  runFrame({ show = true, ahead = true, later = true } = {}) {
     this.video.startFrame();
+    if (this.video.copying) { show = true; this.geometry.playSafe(); } // a copy of the picture can be needed later
+    if (show) { if (this.late3d) this.start3d(); this.render3d.finish(); }
     for (this.line = 0; this.line < LINES && !this.stopped; this.line++) {
       this.hblank = false;
-      if (this.line === 192) { this.video.endFrame(); if (this.geometry.vblank()) this.redraw3d = true; }
-      if (this.line === 214 && this.redraw3d && this.io[0].getUint16(0x304, true) & 8) { this.redraw3d = false; this.render3d.draw(this.geometry.shown); }
+      if (this.line === 192) { this.video.endFrame(); if (this.geometry.vblank(later)) this.redraw3d = true; }
+      if (this.line === 214 && this.redraw3d && this.io[0].getUint16(0x304, true) & 8) { this.redraw3d = false; this.late3d = true; if (ahead) this.start3d(); }
       for (let i = 0; i < 2; i++) {
         const stat = this.io[i].getUint16(4, true);
         if (this.line === 192) { if (stat & 8) this.raise(i, IRQ.vblank); for (let ch = 0; ch < 4; ch++) this.dma(i, ch, 1); }
@@ -2322,7 +2456,7 @@ class Runtime {
         this.slice = k;
         if (k === SLICES - 1) {
           this.hblank = true;
-          if (this.line < 192) this.video.line(this.line);
+          if (show && this.line < 192) this.video.line(this.line);
           for (let i = 0; i < 2; i++) { if (this.io[i].getUint16(4, true) & 0x10) this.raise(i, IRQ.hblank); if (this.line < 192 && !i) for (let ch = 0; ch < 4; ch++) this.dma(i, ch, 2); }
         }
         this.runCpu(0, LINE_CYCLES / SLICES); this.runCpu(1, LINE_CYCLES / SLICES / 2);
@@ -2332,11 +2466,11 @@ class Runtime {
     this.frame++; this.line = 0; this.slice = 0; this.sound.sync();
   }
 
-  /** RGBA pixels, 256x192. 0 = top, 1 = bottom. */
+  /** RGBA pixels, 256x192. 0 = top, 1 = bottom. The next frame overwrites them. */
   screen(which) {
     const power = this.io[0].getUint16(0x304, true), engine = power & 0x8000 ? which : 1 - which;
     if (!(power & 1)) { const off = new Uint8ClampedArray(256 * 192 * 4); for (let p = 3; p < off.length; p += 4) off[p] = 255; return off; }
-    return new Uint8ClampedArray(this.video.out[engine].buffer.slice(0));
+    return this.video.bytes[engine];
   }
   report() {
     const top = (m) => [...m].sort((a, b) => b[1] - a[1]).slice(0, 12).map(([k, n]) => `${k} x${n}`);
@@ -2378,6 +2512,12 @@ class Pacer {
     this.owed -= n;
     return Math.min(n, 3); // after a long gap the missed time is dropped, not replayed
   }
+}
+
+/** Which frames to show when drawing them all takes too long: every first, second, third or fourth. Times in ms. */
+function rhythm(drawn, undrawn, spare = 0.95) {
+  for (let every = 1; every <= 4; every++) if (drawn + (every - 1) * undrawn <= every * FRAME_MS * spare) return every;
+  return 4;
 }
 
 /** DS buttons in the order of their bits, and the key each one starts out with. */
@@ -2425,8 +2565,9 @@ function toScreen(box, clientX, clientY) {
 }
 
 class Player {
-  constructor(runtime, { top, bottom, keymap = new Keymap(), speaker = null, onSecond = () => {}, onStop = () => {} }) {
-    Object.assign(this, { runtime, onSecond, onStop, bottom, speaker, pacer: new Pacer(), buttons: new Buttons(), at: null, paused: false, off: new AbortController() });
+  constructor(runtime, { top, bottom, keymap = new Keymap(), speaker = null, onSecond = () => {}, onStop = () => {}, clock = () => performance.now() }) {
+    this.every = 1; this.place = 0; this.drawn = 0; this.undrawn = 0; this.wait = 0; this.shown = 0;
+    Object.assign(this, { clock, runtime, onSecond, onStop, bottom, speaker, pacer: new Pacer(), buttons: new Buttons(), at: null, paused: false, off: new AbortController() });
     this.canvases = [top, bottom].map((c) => c.getContext('2d'));
     const listen = (target, name, fn) => target.addEventListener(name, fn, { signal: this.off.signal }), { buttons } = this;
     const key = (down) => (e) => {
@@ -2444,11 +2585,28 @@ class Player {
     listen(bottom, 'pointermove', (e) => { if (buttons.held >> STYLUS & 1) touch(e); });
     for (const name of ['pointerup', 'pointercancel']) listen(bottom, name, () => buttons.up(STYLUS));
   }
-  frame() {
+  /** Runs the frames that are due. A computer that cannot draw them all skips drawing some, in a steady rhythm, so the game itself keeps its speed. */
+  advance(n) {
+    let news = false;
+    for (let k = 0; k < n && !this.runtime.stopped; k++) {
+      const { every } = this, place = this.place = (this.place + 1) % every, show = place === 0, t = this.clock();
+      this.frame({ show, ahead: (place + 1) % every === 0, later: (place + 2) % every === 0 });
+      const took = Math.min(60, this.clock() - t), kind = show ? 'drawn' : 'undrawn'; // one long hiccup must not count for much
+      this[kind] = this[kind] ? this[kind] + (took - this[kind]) * 0.1 : took;
+      if (show) { news = true; this.shown++; this.pickRhythm(); } this.wait--;
+    }
+    if (news) this.draw();
+  }
+  pickRhythm() {
+    if (this.wait > 0) return;
+    const undrawn = this.undrawn || this.drawn * 0.5, slower = rhythm(this.drawn, undrawn), faster = rhythm(this.drawn, undrawn, 0.92), next = slower > this.every ? slower : Math.min(this.every, faster);
+    if (next !== this.every) { this.every = next; this.wait = 60; }
+  }
+  frame(how) {
     const now = this.buttons.next(); let pads = 0;
     for (const pad of navigator.getGamepads?.() ?? []) if (pad?.connected) pads |= padButtons(pad);
     this.runtime.keys = (now & 0xFFF) | pads; this.runtime.touch = now >> STYLUS & 1 ? this.at : null;
-    this.runtime.runFrame(); this.speaker?.push(this.runtime.sound.take());
+    this.runtime.runFrame(how); this.speaker?.push(this.runtime.sound.take());
   }
   draw() { this.canvases.forEach((c, n) => c.putImageData(new ImageData(this.runtime.screen(n), 256, 192), 0, 0)); }
   start() {
@@ -2457,8 +2615,8 @@ class Player {
       if (this.off.signal.aborted) return;
       since ??= now;
       const n = this.pacer.due(now), t = performance.now(); // time spent paused is dropped here too
-      if (!this.paused) { for (let k = 0; k < n && !this.runtime.stopped; k++) this.frame(); if (n) this.draw(); frames += n; busy += performance.now() - t; }
-      if (now - since >= 1000) { this.onSecond({ paused: this.paused, fps: frames * 1000 / (now - since), msPerFrame: busy / Math.max(1, frames) }); since = now; frames = 0; busy = 0; }
+      if (!this.paused) { this.advance(n); frames += n; busy += performance.now() - t; }
+      if (now - since >= 1000) { this.onSecond({ paused: this.paused, fps: frames * 1000 / (now - since), shown: this.shown * 1000 / (now - since), msPerFrame: busy / Math.max(1, frames) }); since = now; frames = 0; busy = 0; this.shown = 0; }
       if (this.runtime.stopped) { this.stop(); this.onStop(this.runtime.stopped); return; }
       requestAnimationFrame(tick);
     };
@@ -2468,7 +2626,7 @@ class Player {
   stop() { this.off.abort(); }
 }
 
-return { BUTTONS, Buttons, FRAME_MS, KEYS, Keymap, Pacer, Player, padButtons, toScreen };
+return { BUTTONS, Buttons, FRAME_MS, KEYS, Keymap, Pacer, Player, padButtons, rhythm, toScreen };
 })();
 $m['speaker.js'] = (() => {
 // Plays the game's sound through the browser. Browsers only allow sound after a click, tap or key press.
@@ -2559,7 +2717,23 @@ async function speedTest(runtime, { script = RACE_SCRIPT, detail = 120, draw = (
     const sorted = [...l].sort((a, b) => a - b), tidy = (x) => +x.toFixed(1);
     return [k, { frames: l.length, ms: tidy(l.reduce((a, x) => a + x, 0) / l.length), slowest: tidy(sorted[Math.floor(l.length * 0.99)]), late: tidy(l.filter((x) => x > FRAME_MS).length * 100 / l.length) }];
   }));
-  return { parts, spent: runtime.stopped ? null : profile(runtime, detail, runtime.keys), stopped: runtime.stopped };
+  let play = null;
+  if (parts.race && !runtime.stopped) {
+    play = { every: 1, ms: parts.race.ms };
+    while (play.ms > FRAME_MS * 0.95 && play.every < 4 && !runtime.stopped) play = await asPlayed(runtime, play.every + 1, { clock, pause, draw });
+  }
+  return { parts, play, spent: runtime.stopped ? null : profile(runtime, detail, runtime.keys), stopped: runtime.stopped };
+}
+
+/** Time per frame when only every second, third or fourth picture is drawn, as the player does on slow devices. */
+async function asPlayed(runtime, every, { clock, pause, draw }, frames = every * 24) {
+  let spent = 0, done = 0;
+  for (; done < frames && !runtime.stopped; done++) {
+    const t = clock(), show = (done + 1) % every === 0;
+    runtime.runFrame({ show, ahead: (done + 2) % every === 0, later: (done + 3) % every === 0 }); runtime.sound.take(); if (show) draw(); spent += clock() - t;
+    if (show) await pause();
+  }
+  return { every, ms: +(spent / done).toFixed(1) };
 }
 
 /** Where the time goes, in ms per frame. Measuring adds a little time of its own. */
@@ -2584,13 +2758,16 @@ function deviceInfo() {
 }
 
 /** The result as a few lines to read, copy or type over. */
-function resultText({ translated, parts, spent, stopped, hidden }, device) {
+function resultText({ translated, parts, play, spent, stopped, hidden }, device) {
   const race = parts.race, lines = [];
   if (hidden) lines.push('The page was hidden for part of the test, so these numbers are off. Please run it again.');
   if (stopped) lines.push(`The game stopped: ${stopped.reason} (${stopped.processor}, 0x${stopped.address.toString(16)}).`);
-  else lines.push(race.ms <= FRAME_MS ? `Races run at full speed${race.late > 5 ? ', with some slow frames' : ''}.` : `Races run at about ${Math.round(FRAME_MS * 100 / race.ms)}% of full speed.`);
+  else if (play?.every > 1) {
+    const speed = Math.min(1, FRAME_MS / play.ms); lines.push(`Races run at ${speed === 1 ? 'full speed' : `about ${Math.round(speed * 100)}% of full speed`}, showing ${Math.round(60 / play.every * speed)} pictures per second.`);
+  } else lines.push(race.ms <= FRAME_MS ? `Races run at full speed${race.late > 5 ? ', with some slow frames' : ''}.` : `Races run at about ${Math.round(FRAME_MS * 100 / race.ms)}% of full speed.`);
   lines.push(`Needed for full speed: under ${FRAME_MS.toFixed(1)} ms per frame.`);
   for (const [k, p] of Object.entries(parts)) lines.push(`${k}: ${p.ms} ms (slowest ${p.slowest}, late ${p.late}%)`);
+  if (play?.every > 1) lines.push(`race as played: ${play.ms} ms, drawing 1 of ${play.every} pictures`);
   if (spent) lines.push(`race time by part: ${Object.entries(spent).map(([k, v]) => `${k} ${v}`).join(', ')}`);
   lines.push(`translating: ${translated} s`, `${device.browser}, ${device.cores} cores, ${device.graphics}`);
   return lines.join('\n');
@@ -2600,7 +2777,7 @@ return { RACE_SCRIPT, deviceInfo, profile, resultText, speedTest };
 })();
 $m['main.js'] = (() => {
 const { startupTest } = $m['session.js'];
-const { BUTTONS, Keymap, Player } = $m['player.js'];
+const { BUTTONS, FRAME_MS, Keymap, Player } = $m['player.js'];
 const { Speaker } = $m['speaker.js'];
 const { SaveKeeper, Store, saveName } = $m['storage.js'];
 const { deviceInfo, resultText, speedTest } = $m['speedtest.js'];
@@ -2641,9 +2818,9 @@ async function runFile(bytes) {
     game = { runtime, bytes, name, seconds, keeper: new SaveKeeper(runtime.saveChip, store, name) };
     const mine = game;
     game.player = new Player(runtime, { top: $('top'), bottom: $('bottom'), keymap: { button: (code) => keymap.button(code) }, speaker,
-      onSecond: ({ paused, fps, msPerFrame }) => {
+      onSecond: ({ paused, fps, shown, msPerFrame }) => {
         const problem = runtime.render3d.failed ?? speaker.failed;
-        status.textContent = paused ? 'Paused' : problem ?? (speaker.waitingForClick ? 'Click the game or press a key to turn on the sound.' : `${Math.round(fps)} frames per second`);
+        status.textContent = paused ? 'Paused' : problem ?? (speaker.waitingForClick ? 'Click the game or press a key to turn on the sound.' : `Game speed ${Math.min(100, Math.round(fps * FRAME_MS / 10))}%, ${Math.round(shown)} pictures per second`);
         if (!paused) showDetails(mine, msPerFrame); if (game === mine) keepSave('check');
       },
       onStop: (s) => { status.textContent = `Stopped: ${s.reason} (${s.processor}, 0x${s.address.toString(16)}).`; showDetails(mine); if (game === mine) keepSave('flush'); } }).start();
